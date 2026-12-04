@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Электронный дневник</title>
+  <link rel="stylesheet" href="/static/diary.css">
+  <script defer src="/static/diary.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar"><strong>Электронный дневник</strong><a href="/docs">Документация API</a></div></header>
+  <main class="wrap">
+    <h1>Ученики и оценки</h1>
+    <p class="muted">Список открыт всем. Чтобы вносить изменения, войдите в аккаунт.</p>
+    <div class="panel">
+      <form id="login" method="post">
+        <label>Логин<input name="username" autocomplete="username" required></label>
+        <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">Войти</button>
+        <button type="submit" value="register">Зарегистрироваться</button>
+      </form>
+      <div id="account" class="bar" hidden><span id="profile"></span><button id="logout" type="button">Выйти</button></div>
+    </div>
+    <p id="message" role="status" aria-live="polite"></p>
+    <div class="columns">
+      <section class="panel">
+        <div class="bar"><h2>Ученики</h2><span id="live" class="muted">Подключаем обновления…</span></div>
+        <form id="search">
+          <label>Поиск по ФИО<input name="q" placeholder="Например, Иванов"></label>
+          <button type="submit">Найти</button>
+        </form>
+        <ul id="students"></ul>
+        <div class="bar"><button id="previous" type="button">Назад</button><span id="page"></span><button id="next" type="button">Дальше</button></div>
+        <section id="create-panel" hidden>
+          <h3>Новый ученик</h3>
+          <form id="create">
+            <label>ФИО<input name="full_name" required maxlength="150"></label>
+            <label>Класс<input name="school_class" placeholder="8А" required></label>
+            <button type="submit">Добавить</button>
+          </form>
+        </section>
+      </section>
+      <section class="panel">
+        <h2>Карточка ученика</h2>
+        <p id="hint" class="muted">Выберите ученика из списка слева.</p>
+        <div id="details" hidden>
+          <h3 id="student-name"></h3>
+          <form id="edit" hidden>
+            <label>ФИО<input name="full_name" required maxlength="150"></label>
+            <label>Класс<input name="school_class" required></label>
+            <button type="submit">Сохранить</button>
+            <button id="delete" type="button" class="danger">Удалить</button>
+          </form>
+          <h3>Оценки</h3>
+          <ul id="grades"></ul>
+          <form id="grade" hidden>
+            <label>Предмет<input name="subject" required></label>
+            <label>Балл<select name="score"><option>5</option><option>4</option><option>3</option><option>2</option></select></label>
+            <label>Дата<input name="date" type="date" required></label>
+            <button type="submit">Поставить оценку</button>
+          </form>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -33,6 +33,8 @@
     "expect_status": 409
   },
   "stats_path": "/api/students/stats",
+  "frontend_url": "http://localhost:8000/",
+  "realtime": {"type": "sse", "path": "/api/events"},
   "auth": {
     "scheme": "basic",
     "register_path": "/auth/register",

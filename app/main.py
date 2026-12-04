@@ -1,3 +1,5 @@
+import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager, closing
 from datetime import date
@@ -8,7 +10,8 @@ from alembic import command
 from alembic.config import Config
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.auth import create_admin, current_user, router
@@ -32,12 +35,47 @@ async def lifespan(app):
 app = FastAPI(title="Электронный дневник", lifespan=lifespan)
 app.include_router(router)
 logger = logging.getLogger("uvicorn.error")
+static_dir = Path(__file__).with_name("static")
+app.mount("/static", StaticFiles(directory=static_dir), name="static")
+listeners = set()
 
 
-# Переход на Swagger с главной страницы
+# Страница дневника работает на том же адресе, что и API.
 @app.get("/", include_in_schema=False)
 async def home():
-    return RedirectResponse(url="/docs")
+    return FileResponse(static_dir / "index.html", headers={
+        "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
+        "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    })
+
+
+def announce_change(action, data):
+    event = "data: " + json.dumps({"action": action, **data}, ensure_ascii=False) + "\n\n"
+    for queue in listeners:
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(event)
+
+
+# Открытые вкладки получают уведомление после каждой записи в базу.
+@app.get("/api/events", tags=["Сервер"], summary="Поток изменений дневника")
+async def events():
+    async def stream():
+        queue = asyncio.Queue(maxsize=1)
+        listeners.add(queue)
+        try:
+            yield ": connected\n\n"
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    event = ": keep-alive\n\n"
+                yield event
+        finally:
+            listeners.discard(queue)
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 # Ответ 400 при неверных данных
@@ -116,6 +154,7 @@ async def log_request(request: Request, call_next):
     status = 500
     try:
         response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
         status = response.status_code
         return response
     finally:
@@ -163,6 +202,7 @@ async def create_student(
             (student["full_name"], student["school_class"], student["status"], student["owner_id"]),
         )
     student["id"] = cursor.lastrowid
+    announce_change("created", student)
     return student
 
 
@@ -225,6 +265,7 @@ async def update_student(
             "UPDATE students SET full_name = ?, school_class = ?, status = ? WHERE id = ?",
             (student["full_name"], student["school_class"], student["status"], student_id),
         )
+    announce_change("updated", {"id": student_id})
     return student
 
 
@@ -234,6 +275,7 @@ async def update_student(
 async def delete_student(student_id: int, db=Depends(get_db), student=Depends(owned_student)):
     with db:
         db.execute("DELETE FROM students WHERE id = ?", (student_id,))
+    announce_change("deleted", {"id": student_id})
     return Response(status_code=204)
 
 
@@ -271,6 +313,7 @@ async def create_grade(
                 "error": "У ученика уже есть оценка по этому предмету за эту дату",
                 "field": "date",
             })
+    announce_change("grade", {"id": student_id})
     return {"id": cursor.lastrowid, "student_id": student_id, "subject": subject, "score": score, "date": day}
 
 

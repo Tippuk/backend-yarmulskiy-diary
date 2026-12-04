@@ -72,10 +72,15 @@ def test_jwt_and_login_limit(monkeypatch):
 
 
 def test_home():
-    response = client.get("/", follow_redirects=False)
-    assert response.status_code == 307
-    assert response.headers["location"] == "/docs"
-    assert client.get("/").status_code == 200
+    response = client.get("/")
+    assert response.status_code == 200
+    assert "/static/diary.js" in response.text
+    csp = response.headers["Content-Security-Policy"]
+    assert "script-src 'self'" in csp and "'unsafe-inline'" not in csp
+    assert client.get("/api/students").headers["X-Content-Type-Options"] == "nosniff"
+    script = client.get("/static/diary.js")
+    assert script.status_code == 200
+    assert "textContent" in script.text and "innerHTML" not in script.text
 
 
 def test_create_student():

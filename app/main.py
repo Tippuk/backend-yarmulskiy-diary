@@ -1,11 +1,11 @@
 import asyncio
 import json
-import logging
+import os
 from contextlib import asynccontextmanager, closing
-from datetime import date
 from pathlib import Path
 from time import perf_counter
 
+import httpx
 from alembic import command
 from alembic.config import Config
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
@@ -16,6 +16,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.auth import create_admin, current_user, router
 from app.db import connect, get_db
+from app.diary_redis import new_cache_key, publish_grade, redis_call, redis_connection
+from app.grade_service import validate_grade
 
 
 def migrate():
@@ -29,12 +31,14 @@ async def lifespan(app):
     migrate()
     with closing(connect()) as db:
         create_admin(db)
-    yield
+    app.state.stats_key = new_cache_key()
+    async with redis_connection() as redis:
+        app.state.redis = redis
+        yield
 
 
 app = FastAPI(title="Электронный дневник", lifespan=lifespan)
 app.include_router(router)
-logger = logging.getLogger("uvicorn.error")
 static_dir = Path(__file__).with_name("static")
 app.mount("/static", StaticFiles(directory=static_dir), name="static")
 listeners = set()
@@ -159,7 +163,7 @@ async def log_request(request: Request, call_next):
         return response
     finally:
         duration = (perf_counter() - start) * 1000
-        logger.info(f"{request.method} {request.url.path} {status} {duration:.2f}ms")
+        print(f"{request.method} {request.url.path} {status} {duration:.2f}ms", flush=True)
 
 
 # Поиск ученика по ID
@@ -237,12 +241,24 @@ async def list_students(
 # Средний балл и количество оценок по каждому предмету
 @app.get("/api/students/stats", tags=["Оценки"], summary="Посмотреть статистику по предметам",
          response_description="Средний балл и количество оценок по каждому предмету")
-async def student_stats(db=Depends(get_db)):
+async def student_stats(response: Response, db=Depends(get_db)):
+    redis = app.state.redis
+    key = app.state.stats_key
+    if redis is not None:
+        cached = await redis_call(redis.get, key)
+        if cached is not None and key == app.state.stats_key:
+            response.headers["X-Cache"] = "HIT"
+            return json.loads(cached)
+        key = app.state.stats_key
     rows = db.execute(
         """SELECT subject, AVG(score) AS average_score, COUNT(*) AS grade_count
            FROM grades GROUP BY subject ORDER BY subject"""
     )
-    return [dict(row) for row in rows]
+    stats = [dict(row) for row in rows]
+    if redis is not None:
+        await redis_call(redis.set, key, json.dumps(stats, ensure_ascii=False), ex=30)
+    response.headers["X-Cache"] = "MISS"
+    return stats
 
 
 # Получение одного ученика
@@ -275,31 +291,49 @@ async def update_student(
 async def delete_student(student_id: int, db=Depends(get_db), student=Depends(owned_student)):
     with db:
         db.execute("DELETE FROM students WHERE id = ?", (student_id,))
+    app.state.stats_key = new_cache_key()
     announce_change("deleted", {"id": student_id})
     return Response(status_code=204)
+
+
+# В Docker оценку проверяет соседний сервис; без Docker — та же функция локально.
+async def check_grade(data):
+    service_url = os.getenv("GRADE_SERVICE_URL")
+    if not service_url:
+        return validate_grade(data)
+
+    try:
+        async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
+            response = await client.post(f"{service_url}/validate", json=data)
+        if response.status_code == 400:
+            detail = response.json()["detail"]
+            if isinstance(detail["error"], str) and isinstance(detail["field"], str):
+                raise HTTPException(400, detail=detail)
+        response.raise_for_status()
+        grade = response.json()
+        if not isinstance(grade, dict):
+            raise ValueError("Ожидался JSON-объект")
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(503, "Сервис проверки оценок недоступен") from exc
+    try:
+        return validate_grade(grade)
+    except HTTPException as exc:
+        raise HTTPException(503, "Сервис проверки оценок недоступен") from exc
 
 
 # Добавление оценки ученику
 @app.post("/api/students/{student_id}/grades", status_code=201, tags=["Оценки"],
           summary="Поставить оценку", response_description="Оценка добавлена",
-          responses={409: {"description": "Оценка по этому предмету за эту дату уже есть"}})
+          responses={409: {"description": "Оценка по этому предмету за эту дату уже есть"},
+                     503: {"description": "Сервис проверки оценок недоступен"}})
 async def create_grade(
     student_id: int,
     data: dict = Body(examples=[{"subject": "Математика", "score": 5, "date": "2026-11-07"}]),
     db=Depends(get_db),
     student=Depends(owned_student),
 ):
-    subject = data.get("subject")
-    score = data.get("score")
-    if not isinstance(subject, str) or not subject.strip():
-        bad_request("Укажите предмет", "subject")
-    if type(score) is not int or not 2 <= score <= 5:
-        bad_request("Оценка должна быть целым числом от 2 до 5", "score")
-    try:
-        day = date.fromisoformat(data.get("date")).isoformat()
-    except (TypeError, ValueError):
-        bad_request("Укажите дату в формате ГГГГ-ММ-ДД", "date")
-    subject = subject.strip()
+    grade = await check_grade(data)
+    subject, score, day = grade["subject"], grade["score"], grade["date"]
     with db:
         cursor = db.execute(
             """INSERT INTO grades (student_id, subject, score, date)
@@ -313,8 +347,12 @@ async def create_grade(
                 "error": "У ученика уже есть оценка по этому предмету за эту дату",
                 "field": "date",
             })
+    app.state.stats_key = new_cache_key()
+    grade = {"id": cursor.lastrowid, "student_id": student_id, "subject": subject, "score": score, "date": day}
     announce_change("grade", {"id": student_id})
-    return {"id": cursor.lastrowid, "student_id": student_id, "subject": subject, "score": score, "date": day}
+    if app.state.redis is not None:
+        await publish_grade(app.state.redis, grade)
+    return grade
 
 
 # Список оценок ученика

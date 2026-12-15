@@ -1,0 +1,7 @@
+name: backcheck
+on:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  backcheck:
+    uses: bozhedom/backcheck/.github/workflows/lab5.yml@v1

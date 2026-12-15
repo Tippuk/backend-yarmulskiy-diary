@@ -1,11 +1,13 @@
 from contextlib import closing
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import main
+from app import diary_redis, main
 from app.auth import failures
 from app.db import connect
+from app.grade_service import app as grade_app
 
 client = TestClient(main.app)
 
@@ -13,6 +15,8 @@ client = TestClient(main.app)
 @pytest.fixture(autouse=True)
 def test_database(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "test.db"))
+    monkeypatch.delenv("GRADE_SERVICE_URL", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
     monkeypatch.setenv("JWT_SECRET", "test-secret-with-at-least-32-bytes")
     monkeypatch.setenv("ADMIN_USERNAME", "admin")
     monkeypatch.setenv("ADMIN_PASSWORD", "admin-test-pass")
@@ -93,6 +97,86 @@ def test_create_student():
     assert student["id"] == 1
     assert student["full_name"] == "Иванов Иван"
     assert student["status"] == "active"
+
+
+def test_create_student_requires_login():
+    response = client.post("/api/students", json={
+        "full_name": "Иванов Иван", "school_class": "8А",
+    }, auth=None)
+    assert response.status_code == 401
+
+
+def test_stats_cache_and_grade_event(monkeypatch):
+    class RedisStub:
+        values = {}
+        messages = []
+
+        async def get(self, key):
+            return self.values.get(key)
+
+        async def set(self, key, value, *, ex):
+            assert ex == 30
+            self.values[key] = value
+
+        async def xadd(self, stream, fields, **kwargs):
+            self.messages.append((stream, fields))
+
+    async def call(operation, *args, **kwargs):
+        return await operation(*args, **kwargs)
+
+    redis = RedisStub()
+    monkeypatch.setattr(main.app.state, "redis", redis)
+    monkeypatch.setattr(main, "redis_call", call)
+    monkeypatch.setattr(diary_redis, "redis_call", call)
+    student = client.post("/api/students", json={"full_name": "Иванов Иван", "school_class": "8А"}).json()
+    stats = "/api/students/stats"
+    assert client.get(stats).headers["X-Cache"] == "MISS"
+    assert client.get(stats).headers["X-Cache"] == "HIT"
+
+    path = f"/api/students/{student['id']}"
+    assert client.post(path + "/grades", json={
+        "subject": "bc-demo", "score": 5, "date": "2026-11-07",
+    }).status_code == 201
+    fresh = client.get(stats)
+    assert fresh.headers["X-Cache"] == "MISS"
+    assert fresh.json() == [{"subject": "bc-demo", "average_score": 5, "grade_count": 1}]
+    assert client.get(stats).headers["X-Cache"] == "HIT"
+    assert len(redis.messages) == 1
+    stream, fields = redis.messages[0]
+    assert stream == diary_redis.EVENTS
+    assert '"subject": "bc-demo"' in fields["grade"]
+
+    assert client.delete(path).status_code == 204
+    cleared = client.get(stats)
+    assert cleared.headers["X-Cache"] == "MISS"
+    assert cleared.json() == []
+
+
+def test_grade_service(monkeypatch):
+    student = client.post("/api/students", json={"full_name": "Иванов Иван", "school_class": "8А"}).json()
+    path = f"/api/students/{student['id']}/grades"
+    grade = {"subject": " Математика ", "score": 5, "date": "2026-11-07"}
+    monkeypatch.setenv("GRADE_SERVICE_URL", "http://grades:8001")
+    async_client = httpx.AsyncClient
+    transport = httpx.ASGITransport(app=grade_app)
+    monkeypatch.setattr(main.httpx, "AsyncClient", lambda **kwargs: async_client(transport=transport, **kwargs))
+
+    invalid = client.post(path, json={**grade, "score": 6})
+    assert invalid.status_code == 400
+    assert invalid.json()["field"] == "score"
+    assert client.get(path).json() == []
+    saved = client.post(path, json=grade)
+    assert saved.status_code == 201
+    assert saved.json()["subject"] == "Математика"
+
+    def offline(request):
+        assert str(request.url) == "http://grades:8001/validate"
+        raise httpx.ConnectError("Сервис остановлен", request=request)
+
+    transport = httpx.MockTransport(offline)
+    unavailable = client.post(path, json={**grade, "date": "2026-11-08"})
+    assert unavailable.status_code == 503
+    assert client.get(path).json() == [saved.json()]
 
 
 def test_get_student():
@@ -275,10 +359,10 @@ def test_docs():
     assert paths["/api/students/{student_id}/grades"]["get"]["tags"] == ["Оценки"]
 
 
-def test_request_log(caplog):
-    import logging
-
-    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
-        client.get("/health")
-    assert "GET /health 200" in caplog.text
-    assert "ms" in caplog.text
+def test_request_log(capsys):
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/students/999999").status_code == 404
+    logs = capsys.readouterr().out
+    assert "GET /health 200 " in logs
+    assert "GET /api/students/999999 404 " in logs
+    assert "ms" in logs

@@ -34,6 +34,27 @@
   },
   "stats_path": "/api/students/stats",
   "frontend_url": "http://localhost:8000/",
+  "compose_service": "backend",
+  "proxy_url": "http://localhost:8080",
+  "cache": {"path": "/api/students/stats", "header": "X-Cache"},
+  "broker": {
+    "consumer": "notifier",
+    "trigger": {
+      "method": "POST",
+      "path": "/api/students/{id}/grades",
+      "body": {"subject": "{tag}", "score": 5, "date": "2026-11-07"}
+    }
+  },
+  "public_url": null,
+  "second_service": {
+    "name": "grades",
+    "trigger": {
+      "method": "POST",
+      "path": "/api/students/{id}/grades",
+      "body": {"subject": "Математика", "score": 5, "date": "2026-11-07"}
+    },
+    "expect_when_down": [503]
+  },
   "realtime": {"type": "sse", "path": "/api/events"},
   "auth": {
     "scheme": "basic",
